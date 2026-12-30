@@ -1,0 +1,231 @@
+# AI-authored deployment reference for the Python unit converter.
+# Keep this file beside app.py, converter.py and requirements.txt.
+# Docker Compose 2.23.1+ with BuildKit. Docker Desktop includes both.
+#
+# Start    docker compose -f compose.standalone.yaml up -d --build --wait
+# Inspect  docker compose -f compose.standalone.yaml ps
+# Test     curl -i http://127.0.0.1:8000/health
+# Try      curl 'http://127.0.0.1:8000/convert?value=5&from_unit=km&to_unit=m'
+# Stop     docker compose -f compose.standalone.yaml down
+#
+# Open http://127.0.0.1:9090/targets and http://127.0.0.1:3000/d/unit-converter/unit-converter
+# The optional error demonstration is disabled unless explicitly enabled at startup.
+
+name: unit-converter-standalone
+
+x-runtime: &runtime
+  restart: "on-failure:3"
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "3"
+
+services:
+  api:
+    <<: *runtime
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.12-slim
+        ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+        WORKDIR /app
+        COPY requirements.txt ./
+        # Optional build arguments for an offline package mirror.
+        ARG PIP_FIND_LINKS
+        ARG PIP_NO_INDEX
+        ARG PIP_TRUSTED_HOST
+        RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
+        COPY app.py converter.py ./
+        USER 10001:10001
+        EXPOSE 8000
+        # All threads share the same in-memory metrics registry.
+        CMD ["gunicorn", "--no-control-socket", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "app:app"]
+    environment:
+      ENABLE_DEMO_ERRORS: "${ENABLE_DEMO_ERRORS:-0}"
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges=true"]
+    stop_grace_period: 35s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import json
+          from urllib.request import urlopen
+          with urlopen("http://127.0.0.1:8000/health", timeout=3) as response:
+              if response.status != 200 or json.load(response) != {"status": "ok"}:
+                  raise SystemExit(1)
+      interval: 20s
+      timeout: 25s
+      start_period: 60s
+      retries: 6
+
+  prometheus:
+    <<: *runtime
+    image: prom/prometheus:v3.17.0
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      - --config.file=/etc/prometheus/unit-converter.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    configs:
+      - source: scrape
+        target: /etc/prometheus/unit-converter.yml
+    volumes:
+      - samples:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
+
+  grafana:
+    <<: *runtime
+    image: grafana/grafana:13.4.1
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    # A local, read-only dashboard. Do not expose this viewer to the Internet.
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/converter.json
+    configs:
+      - source: datasource
+        target: /etc/grafana/provisioning/datasources/prometheus.yaml
+      - source: provider
+        target: /etc/grafana/provisioning/dashboards/provider.yaml
+      - source: dashboard
+        target: /etc/grafana/provisioning/dashboards/converter.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 2m
+      retries: 20
+
+# Compose supplies these four files from the strings below.
+configs:
+  scrape:
+    content: |
+      global:
+        scrape_interval: 5s
+        scrape_timeout: 4s
+      scrape_configs:
+        - job_name: converter
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["api:8000"]
+
+  datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          uid: converter-prometheus
+          url: http://prometheus:9090
+          access: proxy
+          isDefault: true
+          editable: false
+          jsonData:
+            httpMethod: POST
+            timeInterval: 5s
+
+  provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: Unit converter
+          orgId: 1
+          type: file
+          allowUiUpdates: false
+          updateIntervalSeconds: 15
+          options:
+            path: /etc/grafana/provisioning/dashboards
+
+  dashboard:
+    content: |
+      {
+        "uid": "unit-converter",
+        "title": "Unit converter",
+        "description": "Requests to /convert only. Health checks and scrapes do not affect these graphs.",
+        "schemaVersion": 39,
+        "version": 1,
+        "editable": false,
+        "tags": ["esof401", "api"],
+        "timezone": "browser",
+        "refresh": "5s",
+        "time": {"from": "now-5m", "to": "now"},
+        "panels": [
+          {
+            "id": 1,
+            "type": "timeseries",
+            "title": "Conversion requests by HTTP status",
+            "description": "Cumulative count since the API process started. A restart resets these counters.",
+            "datasource": {"type": "prometheus", "uid": "converter-prometheus"},
+            "gridPos": {"h": 12, "w": 12, "x": 0, "y": 0},
+            "targets": [
+              {
+                "refId": "A",
+                "expr": "sum by (status) (converter_requests_total{job=\"converter\",route=\"/convert\"})",
+                "legendFormat": "HTTP {{status}}",
+                "range": true
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {"min": 0, "decimals": 0, "unit": "short", "custom": {"drawStyle": "line", "lineInterpolation": "stepAfter", "lineWidth": 2, "fillOpacity": 7}},
+              "overrides": [
+                {"matcher": {"id": "byName", "options": "HTTP 200"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]},
+                {"matcher": {"id": "byName", "options": "HTTP 400"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]},
+                {"matcher": {"id": "byName", "options": "HTTP 500"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}
+              ]
+            },
+            "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}}
+          },
+          {
+            "id": 2,
+            "type": "timeseries",
+            "title": "Conversion latency · 95th percentile",
+            "description": "Estimated server duration in milliseconds for the past minute. Gaps are expected when no conversions occur.",
+            "datasource": {"type": "prometheus", "uid": "converter-prometheus"},
+            "gridPos": {"h": 12, "w": 12, "x": 12, "y": 0},
+            "targets": [
+              {
+                "refId": "A",
+                "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(converter_request_duration_seconds_bucket{job=\"converter\",route=\"/convert\"}[1m])))",
+                "legendFormat": "p95 over 1 minute",
+                "range": true
+              }
+            ],
+            "fieldConfig": {
+              "defaults": {"min": 0, "unit": "ms", "decimals": 3, "color": {"mode": "fixed", "fixedColor": "blue"}, "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 18, "spanNulls": false}},
+              "overrides": []
+            },
+            "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "single"}}
+          }
+        ]
+      }
+
+volumes:
+  samples:
