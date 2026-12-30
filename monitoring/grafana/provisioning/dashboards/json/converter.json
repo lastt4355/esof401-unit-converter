@@ -1,0 +1,60 @@
+{
+  "uid": "unit-converter",
+  "title": "Unit converter",
+  "description": "Requests to /convert only. Health checks and scrapes do not affect these graphs.",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "tags": ["esof401", "api"],
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {"from": "now-5m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Conversion requests by HTTP status",
+      "description": "Cumulative count since the API process started. A restart resets these counters.",
+      "datasource": {"type": "prometheus", "uid": "converter-prometheus"},
+      "gridPos": {"h": 12, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (converter_requests_total{job=\"converter\",route=\"/convert\"})",
+          "legendFormat": "HTTP {{status}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {"min": 0, "decimals": 0, "unit": "short", "custom": {"drawStyle": "line", "lineInterpolation": "stepAfter", "lineWidth": 2, "fillOpacity": 7}},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "HTTP 200"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}}]},
+          {"matcher": {"id": "byName", "options": "HTTP 400"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "orange"}}]},
+          {"matcher": {"id": "byName", "options": "HTTP 500"}, "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "red"}}]}
+        ]
+      },
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Conversion latency · 95th percentile",
+      "description": "Estimated server duration in milliseconds for the past minute. Gaps are expected when no conversions occur.",
+      "datasource": {"type": "prometheus", "uid": "converter-prometheus"},
+      "gridPos": {"h": 12, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(converter_request_duration_seconds_bucket{job=\"converter\",route=\"/convert\"}[1m])))",
+          "legendFormat": "p95 over 1 minute",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {"min": 0, "unit": "ms", "decimals": 3, "color": {"mode": "fixed", "fixedColor": "blue"}, "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 18, "spanNulls": false}},
+        "overrides": []
+      },
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "single"}}
+    }
+  ]
+}
